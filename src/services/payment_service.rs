@@ -72,73 +72,115 @@ impl PaymentService {
         let start_time = Instant::now();
         let requested_at = Utc::now();
 
-        // Validate input
+        // Fast input validation
         self.validate_payment_request(&request)?;
 
-        info!(
-            correlation_id = %request.correlation_id,
-            amount = %request.amount,
-            "Processing payment request"
+        // Parallel duplicate check and processor selection
+        let (duplicate_check, processor_choice) = tokio::join!(
+            self.db.check_duplicate(&request.correlation_id),
+            self.select_processor_fast()
         );
 
-        // Check for duplicate
-        if self.db.check_duplicate(&request.correlation_id).await? {
-            warn!(correlation_id = %request.correlation_id, "Duplicate payment detected");
+        if duplicate_check? {
             return Err(ProcessingError::DuplicatePayment);
         }
 
-        // Get processor choice based on health and circuit breaker status
-        let processor_choice = self.select_processor().await;
-        debug!("Selected processor strategy: {:?}", processor_choice);
-
+        // Fast processor execution with minimal overhead
         let (processor_used, processing_result) = match processor_choice {
             ProcessorChoice::Default => {
-                ("default", self.try_processor("default", &request, requested_at).await)
+                ("default", self.try_processor_fast("default", &request, requested_at).await)
             }
             ProcessorChoice::Fallback => {
-                ("fallback", self.try_processor("fallback", &request, requested_at).await)
+                ("fallback", self.try_processor_fast("fallback", &request, requested_at).await)
             }
             ProcessorChoice::DefaultWithFallback => {
-                // Try default first, fallback on failure
-                match self.try_processor("default", &request, requested_at).await {
+                // Optimized fallback with immediate retry
+                match self.try_processor_fast("default", &request, requested_at).await {
                     Ok(_) => ("default", Ok(())),
-                    Err(e) => {
-                        warn!("Default processor failed, trying fallback: {}", e);
-                        ("fallback", self.try_processor("fallback", &request, requested_at).await)
+                    Err(_) => {
+                        ("fallback", self.try_processor_fast("fallback", &request, requested_at).await)
                     }
                 }
             }
             ProcessorChoice::None => {
-                error!("No processors available");
                 return Err(ProcessingError::AllProcessorsDown);
             }
         };
 
-        // Handle processing result
+        // Handle result with minimal logging for performance
         match processing_result {
             Ok(_) => {
-                let record = self.db.record_payment(&request, processor_used, requested_at).await?;
-                
-                let latency = start_time.elapsed();
-                info!(
-                    correlation_id = %request.correlation_id,
-                    amount = %request.amount,
-                    processor = %processor_used,
-                    latency_ms = %latency.as_millis(),
-                    "Payment processed successfully"
-                );
+                // Always record payment in DB - if processor succeeded, we must record it
+                match self.db.record_payment(&request, processor_used, requested_at).await {
+                    Ok(record) => {
+                        let latency = start_time.elapsed();
+                        if latency.as_millis() > 50 {
+                            debug!("Slow payment: {}ms", latency.as_millis());
+                        }
+                        Ok(record)
+                    }
+                    Err(db_err) => {
+                        // Critical: processor succeeded but DB failed - retry DB insert with exponential backoff
+                        error!(
+                            correlation_id = %request.correlation_id,
+                            processor = %processor_used,
+                            error = %db_err,
+                            "Payment succeeded at processor but DB insert failed - retrying"
+                        );
 
-                Ok(record)
+                        // Retry DB insert up to 3 times with exponential backoff
+                        for retry in 1..=3 {
+                            tokio::time::sleep(tokio::time::Duration::from_millis(retry * 10)).await;
+                            
+                            match self.db.record_payment(&request, processor_used, requested_at).await {
+                                Ok(record) => {
+                                    debug!(
+                                        correlation_id = %request.correlation_id,
+                                        retry = retry,
+                                        "DB insert succeeded on retry"
+                                    );
+                                    return Ok(record);
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        correlation_id = %request.correlation_id,
+                                        retry = retry,
+                                        error = %e,
+                                        "DB insert retry failed"
+                                    );
+                                }
+                            }
+                        }
+                        
+                        // If all retries failed, this creates inconsistency - return error to trigger failure response
+                        error!(
+                            correlation_id = %request.correlation_id,
+                            "All DB insert retries failed - payment will be inconsistent"
+                        );
+                        Err(ProcessingError::Database(sqlx::Error::PoolTimedOut))
+                    }
+                }
             }
-            Err(e) => {
-                error!(
-                    correlation_id = %request.correlation_id,
-                    processor = %processor_used,
-                    error = %e,
-                    "Payment processing failed"
-                );
-                Err(ProcessingError::ProcessorError(e.to_string()))
+            Err(e) => Err(ProcessingError::ProcessorError(e.to_string()))
+        }
+    }
+
+    // Optimized processor selection with minimal async overhead
+    async fn select_processor_fast(&self) -> ProcessorChoice {
+        // Aggressive default preference for maximum profit
+        let health_choice = self.health_service.select_best_processor().await;
+        
+        match health_choice {
+            ProcessorChoice::Default => {
+                // Always try default first - circuit breaker check is lighter
+                ProcessorChoice::Default
             }
+            ProcessorChoice::Fallback => {
+                // Even when health suggests fallback, try default with fallback
+                ProcessorChoice::DefaultWithFallback
+            }
+            ProcessorChoice::DefaultWithFallback => ProcessorChoice::DefaultWithFallback,
+            ProcessorChoice::None => ProcessorChoice::DefaultWithFallback, // Last resort
         }
     }
 
@@ -167,6 +209,42 @@ impl PaymentService {
             }
             other => other,
         }
+    }
+
+    // Fast processor call with minimal circuit breaker overhead
+    async fn try_processor_fast(
+        &self,
+        processor: &str,
+        request: &PaymentRequest,
+        requested_at: chrono::DateTime<Utc>,
+    ) -> Result<()> {
+        let processor_request = ProcessorPaymentRequest {
+            correlation_id: request.correlation_id,
+            amount: request.amount,
+            requested_at,
+        };
+
+        let result = self.processor_client.process_payment(processor, &processor_request).await;
+
+        // Minimal circuit breaker updates - fire and forget for performance
+        match &result {
+            Ok(_) => {
+                let _ = tokio::spawn({
+                    let cb = self.circuit_breaker.clone();
+                    let proc = processor.to_string();
+                    async move { cb.record_success(&proc).await }
+                });
+            }
+            Err(_) => {
+                let _ = tokio::spawn({
+                    let cb = self.circuit_breaker.clone();
+                    let proc = processor.to_string();
+                    async move { cb.record_failure(&proc).await }
+                });
+            }
+        }
+
+        result
     }
 
     async fn try_processor(

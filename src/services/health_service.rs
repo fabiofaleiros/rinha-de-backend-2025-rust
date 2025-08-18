@@ -35,24 +35,19 @@ impl HealthCheckService {
     }
 
     pub async fn select_best_processor(&self) -> ProcessorChoice {
-        let health = self.get_processor_health().await;
-        
-        debug!(
-            "Processor health - Default: failing={}, Fallback: failing={}",
-            health.default.failing, health.fallback.failing
-        );
+        let health = self.health_state.load();
 
-        // Priority 1: Default processor if healthy
+        // Fast path: Always prefer Default for maximum profit, fallback only when necessary
         if !health.default.failing {
             return ProcessorChoice::Default;
         }
 
-        // Priority 2: Fallback as backup
+        // Conservative fallback strategy
         if !health.fallback.failing {
             return ProcessorChoice::Fallback;
         }
 
-        // Priority 3: Try default anyway (might be recovering)
+        // Last resort: try both with Default preference
         ProcessorChoice::DefaultWithFallback
     }
 

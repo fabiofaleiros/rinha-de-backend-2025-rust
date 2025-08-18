@@ -69,22 +69,28 @@ impl CircuitBreakerService {
         if let Some(breaker) = breakers.get(processor) {
             breaker.success_count.fetch_add(1, Ordering::Relaxed);
             
-            match &breaker.state {
+            let should_persist = match &breaker.state {
                 CircuitState::HalfOpen { calls_made } => {
                     let current_calls = calls_made.fetch_add(1, Ordering::Relaxed);
                     
                     if current_calls >= breaker.config.half_open_max_calls {
                         self.transition_to_closed(processor, breaker).await?;
                         info!("Circuit breaker for {} transitioned to CLOSED after successful recovery", processor);
+                        true
+                    } else {
+                        false
                     }
                 }
                 _ => {
                     // Reset failure count on success
                     breaker.failure_count.store(0, Ordering::Relaxed);
+                    false // Don't persist every success for performance
                 }
-            }
+            };
             
-            self.persist_circuit_state(processor, breaker).await?;
+            if should_persist {
+                self.persist_circuit_state(processor, breaker).await?;
+            }
         }
 
         Ok(())

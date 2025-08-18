@@ -23,11 +23,14 @@ struct HealthResponse {
 impl ProcessorClient {
     pub fn new(default_url: String, fallback_url: String) -> Self {
         let client = ClientBuilder::new()
-            .pool_max_idle_per_host(10)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_millis(5000))
+            .pool_max_idle_per_host(20)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .timeout(Duration::from_millis(2000))
+            .connect_timeout(Duration::from_millis(500))
             .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
             .http1_only()
+            .user_agent("rinha-backend/1.0")
             .build()
             .expect("Failed to create HTTP client");
 

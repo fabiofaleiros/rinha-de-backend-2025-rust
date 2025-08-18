@@ -24,6 +24,7 @@ services:
       - DATABASE_URL=postgres://postgres:password@postgres:5432/rinha
       - REDIS_URL=redis://redis:6379
       - PORT=3001
+      - RUST_LOG=info
     networks:
       - payment-processor
     depends_on:
@@ -32,7 +33,7 @@ services:
     deploy:
       resources:
         limits:
-          cpus: "0.4"
+          cpus: "0.5"
           memory: 100M
 
   api-2:
@@ -43,6 +44,7 @@ services:
       - DATABASE_URL=postgres://postgres:password@postgres:5432/rinha
       - REDIS_URL=redis://redis:6379
       - PORT=3002
+      - RUST_LOG=info
     networks:
       - payment-processor
     depends_on:
@@ -51,7 +53,7 @@ services:
     deploy:
       resources:
         limits:
-          cpus: "0.4"
+          cpus: "0.5"
           memory: 100M
   
   postgres:
@@ -65,6 +67,19 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    command: |
+      postgres -c max_connections=100
+               -c shared_buffers=32MB
+               -c effective_cache_size=80MB
+               -c maintenance_work_mem=8MB
+               -c checkpoint_completion_target=0.9
+               -c wal_buffers=1MB
+               -c default_statistics_target=100
+               -c random_page_cost=1.1
+               -c effective_io_concurrency=200
+               -c work_mem=2MB
+               -c synchronous_commit=off
+               -c fsync=off
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d rinha"]
       interval: 5s

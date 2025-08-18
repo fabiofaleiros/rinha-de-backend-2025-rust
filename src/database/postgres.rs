@@ -18,29 +18,28 @@ pub struct DatabasePool {
 impl DatabasePool {
     pub async fn new(database_url: &str) -> Result<Self> {
         let pool = PgPoolOptions::new()
-            .min_connections(5)
-            .max_connections(20)
-            .acquire_timeout(Duration::from_secs(30))
-            .idle_timeout(Duration::from_secs(10))
-            .max_lifetime(Duration::from_secs(300))
+            .min_connections(8)
+            .max_connections(30)
+            .acquire_timeout(Duration::from_secs(5))
+            .idle_timeout(Duration::from_secs(300))
+            .max_lifetime(Duration::from_secs(900))
+            .test_before_acquire(false) // Skip validation for speed
             .connect(database_url)
             .await?;
 
-        // Warm up the pool
-        for _ in 0..5 {
-            let _conn = pool.acquire().await?;
-        }
+        // Test connection
+        let _conn = pool.acquire().await?;
 
         Ok(Self { pool })
     }
 
     pub async fn check_duplicate(&self, correlation_id: &Uuid) -> Result<bool> {
-        let row = sqlx::query("SELECT correlation_id FROM payments WHERE correlation_id = $1")
+        let row = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM payments WHERE correlation_id = $1)")
             .bind(correlation_id)
-            .fetch_optional(&self.pool)
+            .fetch_one(&self.pool)
             .await?;
 
-        Ok(row.is_some())
+        Ok(row)
     }
 
     pub async fn record_payment(
@@ -49,25 +48,17 @@ impl DatabasePool {
         processor: &str,
         requested_at: DateTime<Utc>,
     ) -> Result<PaymentRecord> {
-        let mut tx = self.pool.begin().await?;
-
-        // Check for duplicate within transaction
-        let existing = sqlx::query("SELECT correlation_id FROM payments WHERE correlation_id = $1 FOR UPDATE")
-            .bind(&request.correlation_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-
-        if existing.is_some() {
-            tx.rollback().await?;
-            return Err(anyhow::anyhow!("Duplicate payment"));
-        }
-
         let processed_at = Utc::now();
         
-        sqlx::query(
+        // Use transaction for better reliability
+        let mut tx = self.pool.begin().await?;
+        
+        // Use ON CONFLICT for atomic upsert operation with transaction
+        let result = sqlx::query(
             r#"
             INSERT INTO payments (correlation_id, amount, processor, requested_at, processed_at)
             VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (correlation_id) DO NOTHING
             "#
         )
         .bind(&request.correlation_id)
@@ -78,18 +69,24 @@ impl DatabasePool {
         .execute(&mut *tx)
         .await?;
 
-        let payment_record = PaymentRecord {
-            id: 0, // We don't need the actual ID for our use case
+        // Check if the insert was successful (rows_affected > 0)
+        if result.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Err(anyhow::anyhow!("Duplicate payment"));
+        }
+
+        // Commit the transaction
+        tx.commit().await?;
+
+        Ok(PaymentRecord {
+            id: 0,
             correlation_id: request.correlation_id,
             amount: request.amount,
             processor: processor.to_string(),
             requested_at,
             processed_at,
             created_at: processed_at,
-        };
-
-        tx.commit().await?;
-        Ok(payment_record)
+        })
     }
 
     pub async fn get_payments_summary(
