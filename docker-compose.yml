@@ -1,0 +1,99 @@
+services:
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "9999:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      - payment-processor
+    depends_on:
+      - api-1
+      - api-2
+    deploy:
+      resources:
+        limits:
+          cpus: "0.1"
+          memory: 50M
+
+  api-1:
+    build: .
+    environment:
+      - PAYMENT_PROCESSOR_URL_DEFAULT=http://payment-processor-default:8080
+      - PAYMENT_PROCESSOR_URL_FALLBACK=http://payment-processor-fallback:8080
+      - DATABASE_URL=postgres://postgres:password@postgres:5432/rinha
+      - REDIS_URL=redis://redis:6379
+      - PORT=3001
+    networks:
+      - payment-processor
+    depends_on:
+      - postgres
+      - redis
+    deploy:
+      resources:
+        limits:
+          cpus: "0.4"
+          memory: 100M
+
+  api-2:
+    build: .
+    environment:
+      - PAYMENT_PROCESSOR_URL_DEFAULT=http://payment-processor-default:8080
+      - PAYMENT_PROCESSOR_URL_FALLBACK=http://payment-processor-fallback:8080
+      - DATABASE_URL=postgres://postgres:password@postgres:5432/rinha
+      - REDIS_URL=redis://redis:6379
+      - PORT=3002
+    networks:
+      - payment-processor
+    depends_on:
+      - postgres
+      - redis
+    deploy:
+      resources:
+        limits:
+          cpus: "0.4"
+          memory: 100M
+  
+  postgres:
+    image: postgres:15
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=password
+      - POSTGRES_DB=rinha
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d rinha"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.3"
+          memory: 100M
+    networks:
+      - payment-processor
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.3"
+          memory: 50M
+    networks:
+      - payment-processor
+
+volumes:
+  postgres_data:
+
+networks:
+  payment-processor:
+    external: true
+    driver: bridge
